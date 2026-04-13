@@ -1,0 +1,150 @@
+name: GitOps CI Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: gitops-app
+  IMAGE_TAG: ${{ github.sha }}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true   # Cancel old runs on new push
+
+jobs:
+  ### JOB 1: CODE QUALITY ###
+  lint-test:
+    name: Lint and Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Lint
+        run: flake8 app/ tests/
+      - name: Test with coverage
+        run: pytest tests/ --cov=app --cov-fail-under=80 -v
+
+  ### JOB 2: SECURITY — FS SCAN ###
+  trivy-fs:
+    name: Trivy Filesystem Scan
+    runs-on: ubuntu-latest
+    needs: [lint-test]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: .
+          exit-code: 0            # Report but don't fail on FS scan
+          format: sarif
+          output: trivy-fs.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-fs.sarif
+
+  ### JOB 3: BUILD IMAGE ###
+  build-push:
+    name: Build and Push to ECR
+    runs-on: ubuntu-latest
+    needs: [lint-test, trivy-fs]
+    if: github.ref == 'refs/heads/main'
+    outputs:
+      image-uri: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  ### JOB 4: SCAN THE BUILT IMAGE ###
+  trivy-image:
+    name: Trivy Image Scan
+    runs-on: ubuntu-latest
+    needs: [build-push]
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Login to ECR
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Scan image — fail on CRITICAL
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+          exit-code: 1             # FAIL pipeline if CRITICAL found
+          severity: CRITICAL
+          ignore-unfixed: true
+
+  ### JOB 5: UPDATE MANIFEST — TRIGGERS ARGOCD ###
+  update-manifest:
+    name: Update K8s Manifest in gitops-manifests
+    runs-on: ubuntu-latest
+    needs: [trivy-image]
+    steps:
+      - name: Clone gitops-manifests repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/gitops-manifests
+          token: ${{ secrets.MANIFESTS_REPO_TOKEN }}
+          path: manifests
+
+      - name: Update image tag in manifest
+        run: |
+          cd manifests
+          NEW_IMAGE="${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}"
+
+          # Update image tag for production overlay
+          cd overlays/production
+          kustomize edit set image gitops-app=$NEW_IMAGE
+
+          # Update version label
+          sed -i "s/version: .*/version: \"${{ env.IMAGE_TAG }}\"/g" \
+            ../../base/deployment.yaml
+
+      - name: Commit and push manifest update
+        run: |
+          cd manifests
+          git config user.email "ci@github-actions.com"
+          git config user.name "GitHub Actions CI"
+          git add .
+          git diff --staged --quiet || \
+            git commit -m "ci: update image to ${{ env.IMAGE_TAG }} [skip ci]"
+          git push
+
+      - name: Create deployment annotation comment on commit
+        run: |
+          echo "Deployment triggered for image: ${{ env.IMAGE_TAG }}"
+          echo "ArgoCD will sync within 3 minutes"
+          echo "Production URL: https://app.yourcompany.com"
